@@ -5,6 +5,121 @@ Journal des changements notables. Le plus récent en haut.
 
 ---
 
+## 4. Correction de l'historique des ventes : virement bancaire dans le ticket Z et remplacement d'articles / Sales history correction: bank transfer in ticket Z and article replacement
+
+**Date :** 2026-11-26
+
+**Quoi / What :** Deux outils pour corriger une soirée mal saisie en caisse.
+1. Le ticket Z compte désormais les ventes payées par **virement bancaire** dans le
+   chiffre d'affaires. Une ligne négative en virement fait donc baisser le CA, sans
+   toucher aux totaux espèces et CB.
+2. Nouvelle commande `remplacer_articles_vendus` : sur un créneau, elle liste les
+   articles vendus et demande par quoi remplacer chacun (ex : « Frites -> Repas »).
+   Elle crée l'article cible s'il n'existe pas. Seul le champ `article` des lignes
+   change : prix, quantités, catégories et taux de TVA restent identiques.
+/ 1. Ticket Z now counts bank-transfer sales in turnover, so a negative transfer line
+lowers turnover without changing cash and card totals. 2. New `remplacer_articles_vendus`
+command: lists the articles sold in a time window and replaces them one by one,
+creating the target article if needed. Only the `article` field changes.
+
+**Pourquoi / Why :** Des bénévoles ont composé des prix avec des articles génériques
+(2 frites + 1 thé pour un repas à 10 €). Les rapports par article étaient faux. La
+recette devait aussi être reversée par virement à une autre structure.
+/ Volunteers built prices out of generic articles, so per-article reports were wrong,
+and the revenue had to be handed over to another organisation by bank transfer.
+
+### Fichiers modifiés / Modified files
+| Fichier / File | Changement / Change |
+|---|---|
+| `administration/ticketZ.py` | `MoyenPaiement.TRANSFER` ajouté à `moyens_de_paiement_euro()`. Les gabarits `ticketZ_simple.html`, `rapport_complet.html` et le ticket imprimé parcourent les dictionnaires : la ligne « Virement bancaire » apparaît sans changer de gabarit |
+| `administration/management/commands/remplacer_articles_vendus.py` | **Nouveau.** Remplacement interactif avec `queryset.update()` (jamais `.save()`, qui relancerait fidélité, cashback et impression). Dates lues dans le fuseau du lieu (`Configuration.fuseau_horaire`). Détail par prix dans la liste de départ. Un article créé reçoit la catégorie de l'article d'origine ; le récapitulatif prévient si des lignes ont une autre catégorie que la cible. Dans la transaction, chaque remplacement doit modifier exactement les lignes prévues, sinon tout est annulé |
+| `administration/tests_correction_ventes.py` | **Nouveau.** 4 tests sans Fedow : ligne négative en virement, remplacement avec création unique de l'article (et sa catégorie), date sans fuseau lue dans le fuseau du lieu, annulation sans « oui » |
+
+### Migration
+- **Migration nécessaire / Migration required :** Non / No. Le moyen de paiement
+  « Virement bancaire » existe déjà (créé par `APIcashless/migrations/0252`).
+
+### Non modifié / Not changed
+- Le ticket Z V4 (« Rapport V2 beta », `ticketZ_V4.py` et `V2.html`) ne compte pas le
+  virement : ses colonnes sont codées en dur. Il n'est ni stocké ni envoyé par mail.
+  Il range aussi les lignes d'après la catégorie **actuelle de l'article**, pas celle
+  de la ligne.
+
+### Effet sur les autres instances / Effect on other instances
+- Les ventes Lespass de méthode `VENTE` payées par virement (via `SaleFromLespass`)
+  entrent désormais dans « ventes par moyen de paiement ». Un Reload d'une ancienne
+  clôture peut donc différer de la version archivée. Le versement « Stripe TiBillet
+  transfert », les billets et les adhésions ne changent pas.
+- Pour vérifier une instance :
+  `ArticleVendu.objects.filter(moyen_paiement__categorie='TR').count()`
+
+### Limites de la commande / Command limits
+- Le remplacement vaut pour **toutes** les lignes d'un article dans le créneau. Si de
+  vraies frites ont aussi été vendues, elles deviennent aussi « Repas ». Seul `--pos`
+  permet de filtrer.
+- Les prix ne sont pas regroupés : « 2 Frites à 4 € + 1 Thé à 2 € » devient
+  « Repas (4.00) ×2 » et « Repas (2.00) ×1 », dans les catégories d'origine.
+/ Replacement applies to every line of an article in the window; prices are not merged.
+
+---
+
+## Comment tester (à la main) / Manual test
+
+### Procédure complète sur une soirée
+1. **Dump de la base** avant toute chose.
+2. Remplacer les articles (heures **du lieu**) :
+   `python manage.py remplacer_articles_vendus --debut 2026-11-22T18:00 --fin 2026-11-23T04:00`
+   (option `--pos "Bar"` pour un seul point de vente). Lire le détail par prix,
+   répondre pour chaque article, relire le récapitulatif et ses avertissements de
+   catégorie, taper `oui`.
+3. Ajouter la ligne négative dans `manage.py shell`, car l'admin interdit l'ajout de
+   ventes. Contraintes :
+   - l'article est de méthode `VENTE`, sinon il est hors du chiffre d'affaires ;
+   - l'article **porte une catégorie** sans taux de TVA. Le pre_save copie la
+     catégorie de l'article sur la ligne, et `_quantite_vendus()` ignore les lignes
+     sans catégorie : le total TTC ne baisserait pas ;
+   - `commande` est obligatoire (pas de valeur par défaut) ;
+   - la date est dans le **fuseau du lieu**, et dans le créneau de la soirée ;
+   - l'article n'a pas d'impression directe (`direct_to_printer`), sinon un ticket sort.
+   ```python
+   from uuid import uuid4
+   from decimal import Decimal
+   from datetime import datetime
+   import pytz
+   from APIcashless.models import ArticleVendu, Articles, Categorie, Configuration, MoyenPaiement, PointDeVente
+
+   fuseau_du_lieu = pytz.timezone(Configuration.get_solo().fuseau_horaire)
+   categorie_reversement, created = Categorie.objects.get_or_create(name="Reversement")
+   article_reversement, created = Articles.objects.get_or_create(
+       name="Reversement structure X", methode_choices=Articles.VENTE,
+       defaults={"prix": 0, "categorie": categorie_reversement})
+   ArticleVendu.objects.create(
+       article=article_reversement, prix=Decimal("-1234.50"), qty=1, tva=0,
+       moyen_paiement=MoyenPaiement.objects.get(categorie=MoyenPaiement.TRANSFER),
+       pos=PointDeVente.objects.get(name="Bar"), commande=uuid4(),
+       date_time=fuseau_du_lieu.localize(datetime(2026, 11, 23, 3, 59)),
+       comment="Reversement de la recette de la soirée à la structure X")
+   ```
+4. Dans l'admin, **Clôtures de caisse**, cliquer « -> Reload » sur chaque clôture
+   listée à la fin de la commande. L'ordre n'a pas d'importance : chaque clôture est
+   recalculée depuis les ventes. Il faut seulement le faire **après** les étapes 2 et 3.
+   - Le Reload supprime la clôture avant de la recalculer, hors transaction. Si le
+     recalcul échoue, la clôture est perdue : d'où le dump de l'étape 1.
+   - Chaque recalcul renvoie le mail à `compta_email`. Ce mail peut partir avant que la
+     monnaie dormante d'origine soit remise dans la clôture : la dormante du mail peut
+     différer de celle affichée dans l'admin.
+
+### Vérifications attendues
+- Le rapport n'affiche plus les articles génériques, mais les articles cibles.
+- « Total des ventes par moyen de paiement » affiche une ligne « Virement bancaire »
+  négative. Le total TTC baisse du même montant.
+- Les totaux espèces, CB et le fond de caisse sont identiques à avant.
+
+### Tests automatiques
+`docker exec laboutik_django poetry run python manage.py test administration.tests_correction_ventes`
+
+---
+
 ## 3. Borne kiosk TPE : plus jamais d'écran « Annulé » sans annulation réelle / Kiosk terminal: no "canceled" screen without a real cancellation
 
 **Date :** 2026-07-22

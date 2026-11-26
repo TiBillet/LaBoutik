@@ -59,7 +59,14 @@ def moyens_de_paiement_euro():
         MoyenPaiement.CASH,
         MoyenPaiement.CREDIT_CARD_NOFED,
         MoyenPaiement.CHEQUE,
-        MoyenPaiement.EXTERIEUR_FED
+        MoyenPaiement.EXTERIEUR_FED,
+        # Le virement bancaire compte dans le chiffre d'affaires.
+        # Il sert aux corrections faites a la main : par exemple une ligne
+        # negative pour reverser une recette a une autre structure.
+        # Le CA baisse, mais les totaux especes et CB ne bougent pas.
+        # / Bank transfer counts in turnover (manual corrections, e.g. a
+        # negative line to hand revenue over to another organisation).
+        MoyenPaiement.TRANSFER,
     ]
     return MoyenPaiement.objects.filter(categorie__in=categories_euros)
 
